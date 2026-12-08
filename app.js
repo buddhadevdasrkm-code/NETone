@@ -52,7 +52,7 @@
     workerUrl: DEFAULT_WORKER_URL, // Cloudflare Worker Proxy URL (প্রস্তাবিত)
     workerToken: '',               // ঐচ্ছিক APP_ACCESS_TOKEN (যদি Worker-এ চালু থাকে)
     apiKey: '',                    // বিকল্প: সরাসরি Gemini API Key
-    model: 'gemini-2.5-flash',     // স্থিতিশীল ও উচ্চতর ফ্রি কোটার ডিফল্ট মডেল
+    model: 'gemini-3.8-flash',     // স্থিতিশীল ও উচ্চতর ফ্রি কোটার ডিফল্ট মডেল
     lang: 'bn',
     theme: 'light',
     activeTab: 'study',
@@ -240,7 +240,7 @@
         state.workerUrl = DEFAULT_WORKER_URL;
       }
       if (!state.model || state.model === 'gemini-3.8-flash') {
-        state.model = 'gemini-2.5-flash';
+        state.model = 'gemini-3.6-flash';
       }
     } catch (e) {
       console.warn('State restore skipped:', e);
@@ -1480,7 +1480,7 @@ Rules:
     $('inputApiKey').value = state.apiKey;
     const modelSelect = $('selectAiModel');
     const hasOption = Array.from(modelSelect.options).some((opt) => opt.value === state.model);
-    modelSelect.value = hasOption ? state.model : 'gemini-2.5-flash';
+    modelSelect.value = hasOption ? state.model : 'gemini-3.8-flash';
     $('settingsModal').classList.remove('hidden');
     $('settingsModal').classList.add('flex');
   }
