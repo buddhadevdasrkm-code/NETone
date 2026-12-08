@@ -7,7 +7,7 @@
   /**
    * ডিপ্লয় করার পর আপনার Cloudflare Worker-এর URL এখানে বসিয়ে দিলে
    * যেকোনো শিক্ষার্থী কোনো API Key ছাড়াই সরাসরি অ্যাপটি ব্যবহার করতে পারবে।
-   * উদাহরণ: const DEFAULT_WORKER_URL = 'https://sanskrit-net-proxy.yourname.workers.dev';
+   * উদাহরণ: const DEFAULT_WORKER_URL = 'https://workers-playground-blue-brook-e550.buddhadev-das-rkmvu.workers.dev/';
    */
   const DEFAULT_WORKER_URL = '';
 
