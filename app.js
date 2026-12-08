@@ -13,10 +13,10 @@
 
   // অগ্রাধিকার অনুযায়ী ফলব্যাক মডেলের তালিকা (একটির ফ্রি কোটা শেষ হলে পরেরটি স্বয়ংক্রিয়ভাবে চলবে)
   const FALLBACK_MODELS = [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-2.0-flash',
-    'gemini-2.0-flash-lite'
+    'gemini-3.6-flash',
+    'gemini-3.6-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-3.8-flash-lite'
   ];
 
   // প্রতিটি (Key + Model) কম্বিনেশনের ব্লকড সময় এবং কুলডাউন ট্র্যাক করার স্টেট
