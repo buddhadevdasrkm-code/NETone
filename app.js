@@ -52,7 +52,7 @@
     workerUrl: DEFAULT_WORKER_URL, // Cloudflare Worker Proxy URL (প্রস্তাবিত)
     workerToken: '',               // ঐচ্ছিক APP_ACCESS_TOKEN (যদি Worker-এ চালু থাকে)
     apiKey: '',                    // বিকল্প: সরাসরি Gemini API Key
-    model: 'gemini-3.8-flash',     // স্থিতিশীল ও উচ্চতর ফ্রি কোটার ডিফল্ট মডেল
+    model: 'gemini-2.5-flash',     // স্থিতিশীল ও উচ্চতর ফ্রি কোটার ডিফল্ট মডেল
     lang: 'bn',
     theme: 'light',
     activeTab: 'study',
@@ -240,7 +240,7 @@
         state.workerUrl = DEFAULT_WORKER_URL;
       }
       if (!state.model || state.model === 'gemini-3.8-flash') {
-        state.model = 'gemini-3.6-flash';
+        state.model = 'gemini-2.5-flash';
       }
     } catch (e) {
       console.warn('State restore skipped:', e);
@@ -295,7 +295,7 @@
       if (settingsBtn) settingsBtn.title = 'AI সংযুক্ত নয় — সেটিংস খুলুন';
     }
 
-    ('sidebarSolvedBadge').textContent=`{state.stats.totalAttempted} প্রশ্ন`;
+    $('sidebarSolvedBadge').textContent = `${state.stats.totalAttempted} প্রশ্ন`;
     $('memoryBufferBadge').textContent = `মেমোরি বাফার: ${state.recentConcepts.length}টি টপিক সংরক্ষিত`;
   }
 
@@ -447,7 +447,7 @@
 
       for (let kIdx = 0; kIdx < apiKeys.length; kIdx++) {
         const key = apiKeys[kIdx];
-        const blockKey = `kIdx::{modelName}`;
+        const blockKey = `${kIdx}::${modelName}`;
 
         const blockedUntil = quotaShield.blockedMap[blockKey] || 0;
         if (blockedUntil > now) {
@@ -457,7 +457,7 @@
           continue;
         }
 
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/encodeURIComponent(modelName):generateContent?key={encodeURIComponent(key)}`;
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(key)}`;
 
         try {
           const res = await fetch(endpoint, {
@@ -485,7 +485,7 @@
               if (retrySec < shortestWaitSec) shortestWaitSec = retrySec;
               quotaShield.blockedMap[blockKey] = Date.now() + (retrySec * 1000);
               saveQuotaShield();
-              console.warn(`[QuotaShield] modelName(Key#{kIdx + 1}) এর কোটা শেষ। পরের অপশনে সুইচ হচ্ছে...`);
+              console.warn(`[QuotaShield] ${modelName} (Key #${kIdx + 1}) এর কোটা শেষ। পরের অপশনে সুইচ হচ্ছে...`);
               continue;
             }
 
@@ -725,7 +725,7 @@
 You are an acclaimed Professor of Sanskrit and Chief Examiner for NTA UGC NET-JRF & WB SET (Code 25).
 Create deeply researched, exam-oriented study notes for:
 Unit ${unit.number}: ${unit.title_sa}
-Sub-unit: subunit.titlesa({subunit.title_bn})
+Sub-unit: ${subunit.title_sa} (${subunit.title_bn})
 
 Return ONLY a valid JSON object with these exact keys:
 {
@@ -912,7 +912,7 @@ Rules:
           <div class="flex flex-wrap items-center gap-1.5">
             <span class="text-xs font-bold text-slate-400">#${idx + 1}</span>
             <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 sanskrit-text">${escapeHtml(q.type)}</span>
-            <span class="px-2 py-0.5 rounded-full text-[11px] font-bold diffBadgeColor">{escapeHtml(q.difficulty)}</span>
+            <span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${diffBadgeColor}">${escapeHtml(q.difficulty)}</span>
           </div>
           <button class="btn-bookmark text-xs px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800">
             ${isBookmarked ? '★ বুকমার্কড' : '☆ বুকমার্ক'}
@@ -948,7 +948,7 @@ Rules:
         }
         optBtn.className = `text-left p-3 rounded-xl border text-xs sm:text-sm sanskrit-text flex items-start gap-2 transition ${style}`;
         optBtn.disabled = answered;
-        optBtn.innerHTML = `<span class="font-bold shrink-0">(key)</span><span>{escapeHtml(q.options[key] || '')}</span>`;
+        optBtn.innerHTML = `<span class="font-bold shrink-0">(${key})</span><span>${escapeHtml(q.options[key] || '')}</span>`;
         optBtn.addEventListener('click', () => {
           q.userSelected = key;
           recordAnswerStat(q, key === q.correct_option);
@@ -1110,7 +1110,7 @@ Rules:
     const updateClock = () => {
       const m = String(Math.floor(cbt.secondsLeft / 60)).padStart(2, '0');
       const s = String(cbt.secondsLeft % 60).padStart(2, '0');
-      ('cbtTimerDisplay').textContent=`{m}:${s}`;
+      $('cbtTimerDisplay').textContent = `${m}:${s}`;
     };
     updateClock();
     cbt.timerId = setInterval(() => {
@@ -1231,7 +1231,7 @@ Rules:
           </div>
           <p class="sanskrit-text font-semibold text-sm">${escapeHtml(q.question_sanskrit)}</p>
           <p class="text-emerald-700 dark:text-emerald-300 font-semibold">সঠিক উত্তর: (${q.correct_option}) ${escapeHtml(q.options[q.correct_option])}</p>
-          <p class="text-slate-600 dark:text-slate-300 leading-relaxed">escapeHtml(q.explanationbengali)<strongclass="sanskrit-text">[{escapeHtml(q.source_reference)}]</strong></p>
+          <p class="text-slate-600 dark:text-slate-300 leading-relaxed">${escapeHtml(q.explanation_bengali)} <strong class="sanskrit-text">[${escapeHtml(q.source_reference)}]</strong></p>
         </div>
       `;
     }).join('');
@@ -1286,7 +1286,7 @@ Rules:
         <div class="space-y-1">
           <div class="flex justify-between text-xs">
             <span class="font-semibold">Unit ${unit.number}: ${escapeHtml(unit.title_bn)}</span>
-            <span class="text-slate-500">${att > 0 ? `${pct}% (cor/{att})` : 'অভ্যাস হয়নি'}</span>
+            <span class="text-slate-500">${att > 0 ? `${pct}% (${cor}/${att})` : 'অভ্যাস হয়নি'}</span>
           </div>
           <div class="w-full h-2.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
             <div class="h-full rounded-full ${barColor} transition-all duration-300" style="width: ${att > 0 ? Math.max(pct, 6) : 0}%"></div>
@@ -1346,7 +1346,7 @@ Rules:
       tableHtml = `
         <div class="print-avoid-break" style="margin-top: 14px;">
           <h3 style="font-size: 13px; font-weight: 700; color: #0f172a; margin-bottom: 4px; border-bottom: 1px solid #e2e8f0; padding-bottom: 3px;">তুলনামূলক ছক (Comparative Matrix)</h3>
-          <table class="print-table"><thead><tr>ths</tr></thead><tbody>{trs}</tbody></table>
+          <table class="print-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>
         </div>
       `;
     }
@@ -1456,7 +1456,7 @@ Rules:
   function switchTab(tabName) {
     state.activeTab = tabName;
     document.querySelectorAll('.tab-panel').forEach((sec) => sec.classList.add('hidden'));
-    (`tab-{tabName}`)?.classList.remove('hidden');
+    $(`tab-${tabName}`)?.classList.remove('hidden');
 
     document.querySelectorAll('.nav-tab').forEach((btn) => {
       const active = btn.getAttribute('data-tab') === tabName;
@@ -1480,7 +1480,7 @@ Rules:
     $('inputApiKey').value = state.apiKey;
     const modelSelect = $('selectAiModel');
     const hasOption = Array.from(modelSelect.options).some((opt) => opt.value === state.model);
-    modelSelect.value = hasOption ? state.model : 'gemini-3.8-flash';
+    modelSelect.value = hasOption ? state.model : 'gemini-2.5-flash';
     $('settingsModal').classList.remove('hidden');
     $('settingsModal').classList.add('flex');
   }
@@ -1650,5 +1650,3 @@ Rules:
 
   document.addEventListener('DOMContentLoaded', init);
 })();
-
-
