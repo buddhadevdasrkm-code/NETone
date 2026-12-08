@@ -11,22 +11,37 @@
    */
   const DEFAULT_WORKER_URL = '';
 
-  // অগ্রাধিকার অনুযায়ী ফলব্যাক মডেলের তালিকা (একটির ফ্রি কোটা শেষ হলে পরেরটি স্বয়ংক্রিয়ভাবে চলবে)
+  // ১. সঠিক ও সক্রিয় ফলব্যাক মডেলের তালিকা (ডিফল্ট গভীর Flash, কোটা শেষ হলে স্বয়ংক্রিয়ভাবে Lite)
   const FALLBACK_MODELS = [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash',
+    'gemini-2.0-flash-lite'
+  ];
+
+  // অস্তিত্বহীন বা পুরোনো মডেলের নাম থাকলে স্বয়ংক্রিয়ভাবে সংশোধন করার তালিকা
+  const INVALID_LEGACY_MODELS = new Set([
     'gemini-3.6-flash',
     'gemini-3.6-flash-lite',
     'gemini-3.8-flash',
     'gemini-3.8-flash-lite'
-  ];
+  ]);
 
   // প্রতিটি (Key + Model) কম্বিনেশনের ব্লকড সময় এবং কুলডাউন ট্র্যাক করার স্টেট
   let quotaShield = {
     blockedMap: {},       // { "keyIdx::modelName": unblockTimestampMs }
     lastCallAt: 0,        // দ্রুত ডাবল-ক্লিক ঠেকানোর টাইমস্ট্যাম্প
-    cooldownMs: 2500,     // ২.৫ সেকেন্ড ন্যূনতম কুলডাউন
-    isBusy: false,        // একসাথে একাধিক রিকোয়েস্ট গিয়ে কোটা নষ্ট হওয়া আটকায়
+    cooldownMs: 1200,     // ১.২ সেকেন্ড ন্যূনতম কুলডাউন (কোটা সুরক্ষিত রেখে দ্রুত প্রতিক্রিয়া)
+    isBusy: false,        // একসাথে একাধিক ইউজার-রিকোয়েস্ট গিয়ে কোটা নষ্ট হওয়া আটকায়
     lastUsedModel: '',    // সর্বশেষ সফল মডেল ট্র্যাক করে
     lastViaWorker: false  // সর্বশেষ রিকোয়েস্ট Worker Proxy দিয়ে হয়েছে কিনা
+  };
+
+  // ২. স্মার্ট ব্যাকগ্রাউন্ড প্রি-ফেচ ক্যাশে (০ সেকেন্ডে পরবর্তী গভীর MCQ লোডের জন্য)
+  const prefetchStore = {
+    ready: {},       // { cacheKey: [mcqObj, ...] }
+    inFlight: {},    // { cacheKey: Promise }
+    triggered: {}    // { subunitId: countOfSolvedWhenTriggered }
   };
 
   // Interface Localization (Bengali / Sanskrit)
@@ -52,7 +67,7 @@
     workerUrl: DEFAULT_WORKER_URL, // Cloudflare Worker Proxy URL (প্রস্তাবিত)
     workerToken: '',               // ঐচ্ছিক APP_ACCESS_TOKEN (যদি Worker-এ চালু থাকে)
     apiKey: '',                    // বিকল্প: সরাসরি Gemini API Key
-    model: 'gemini-2.5-flash',     // স্থিতিশীল ও উচ্চতর ফ্রি কোটার ডিফল্ট মডেল
+    model: 'gemini-2.5-flash',     // গভীর শাস্ত্রীয় বিশ্লেষণের জন্য ডিফল্ট মডেল
     lang: 'bn',
     theme: 'light',
     activeTab: 'study',
@@ -116,6 +131,71 @@
     buttonEl.dataset.confirmUntil = String(now + 4500);
     showToast(warningMsg, 4000);
     return false;
+  }
+
+  /**
+   * নেটওয়ার্ক আটকে যাওয়া ঠেকাতে AbortController-সহ নিরাপদ fetch হেল্পার
+   */
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 55000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw new Error('AI সার্ভার থেকে উত্তর আসতে বেশি সময় লাগছে (Timeout)। অনুগ্রহ করে আবার চেষ্টা করুন।');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * AI-এর রিটার্ন করা টেক্সট থেকে নিরাপদভাবে JSON পার্স করে
+   */
+  function safeParseJson(rawText) {
+    const cleaned = String(rawText || '')
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```\s*$/i, '')
+      .trim();
+
+    try {
+      return JSON.parse(cleaned);
+    } catch (firstErr) {
+      // টেক্সটের আগে-পরে অতিরিক্ত কথা থাকলে মূল JSON অংশটুকু আলাদা করার চেষ্টা
+      const firstBrace = cleaned.indexOf('{');
+      const firstBracket = cleaned.indexOf('[');
+      let startIdx = -1;
+      let endIdx = -1;
+
+      if (firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) {
+        startIdx = firstBracket;
+        endIdx = cleaned.lastIndexOf(']');
+      } else if (firstBrace !== -1) {
+        startIdx = firstBrace;
+        endIdx = cleaned.lastIndexOf('}');
+      }
+
+      if (startIdx !== -1 && endIdx > startIdx) {
+        return JSON.parse(cleaned.slice(startIdx, endIdx + 1));
+      }
+      throw firstErr;
+    }
+  }
+
+  /**
+   * স্ট্রিমিং চলাকালীন অসম্পূর্ণ JSON থেকে তাৎক্ষণিক পাঠযোগ্য ফিল্ড (title/context) বের করে
+   */
+  function extractPartialJsonString(raw, key) {
+    const regex = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`);
+    const match = String(raw || '').match(regex);
+    if (!match) return '';
+    return match[1]
+      .replace(/\\n/g, '\n')
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\');
   }
 
   // ==================== কোটা সুরক্ষা ও কানেকশন হেল্পারসমূহ ====================
@@ -213,11 +293,11 @@
   }
 
   /**
-   * বর্তমান সিলেক্ট করা মডেল প্রথমে রেখে ডুপ্লিকেটমুক্ত ফলব্যাক চেইন তৈরি করে
+   * বর্তমান সিলেক্ট করা মডেল প্রথমে রেখে ডুপ্লিকেটমুক্ত ও বৈধ ফলব্যাক চেইন তৈরি করে
    */
   function getOrderedModelList() {
     const list = [];
-    if (state.model && state.model.trim()) {
+    if (state.model && state.model.trim() && !INVALID_LEGACY_MODELS.has(state.model.trim())) {
       list.push(state.model.trim());
     }
     FALLBACK_MODELS.forEach((m) => {
@@ -239,7 +319,7 @@
       if (!state.workerUrl && DEFAULT_WORKER_URL) {
         state.workerUrl = DEFAULT_WORKER_URL;
       }
-      if (!state.model || state.model === 'gemini-3.8-flash') {
+      if (!state.model || INVALID_LEGACY_MODELS.has(state.model)) {
         state.model = 'gemini-2.5-flash';
       }
     } catch (e) {
@@ -391,24 +471,44 @@
   // ==================== CLOUDFLARE WORKER + DIRECT GEMINI CONNECTOR ====================
 
   /**
+   * মডেল অনুযায়ী Smart Thinking Budget যুক্ত করে (গভীরতা অটুট রেখে অতিরিক্ত অপেক্ষা কমায়)
+   */
+  function buildGenerationConfig(modelName, expectJson, thinkingBudget = 1024, temperature = 0.72) {
+    const config = {
+      temperature,
+      ...(expectJson ? { responseMimeType: 'application/json' } : {})
+    };
+
+    // gemini-2.5-flash পরিবারে 0 নয়, নিয়ন্ত্রিত স্মার্ট বাজেট (512-1024) রাখলে
+    // শাস্ত্রীয় গভীরতা ও সূত্র-নির্ভুলতা বজায় থাকে, অথচ অযথা ২০-৩০ সেকেন্ড নষ্ট হয় না।
+    if (modelName.startsWith('gemini-2.5-flash') && Number.isFinite(thinkingBudget) && thinkingBudget > 0) {
+      config.thinkingConfig = { thinkingBudget };
+    }
+
+    return config;
+  }
+
+  /**
    * Cloudflare Worker Proxy-র মাধ্যমে নিরাপদভাবে AI কল করে
    */
-  async function callViaWorkerProxy(workerUrl, promptText, expectJson) {
+  async function callViaWorkerProxy(workerUrl, promptText, expectJson, options = {}) {
+    const { thinkingBudget = 1024, temperature = 0.72, timeoutMs = 55000 } = options;
     const headers = { 'Content-Type': 'application/json' };
     if (state.workerToken && state.workerToken.trim()) {
       headers['X-App-Token'] = state.workerToken.trim();
     }
 
-    const res = await fetch(`${workerUrl}/api/gemini`, {
+    const res = await fetchWithTimeout(`${workerUrl}/api/gemini`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
         prompt: promptText,
         expectJson,
         model: state.model,
-        temperature: 0.75
+        temperature,
+        thinkingBudget
       })
-    });
+    }, timeoutMs);
 
     const result = await res.json().catch(() => ({}));
 
@@ -425,25 +525,78 @@
   }
 
   /**
-   * সরাসরি ব্রাউজার থেকে Gemini API কল করে (ফলব্যাক বা নিজস্ব Key মোড)
+   * সরাসরি ব্রাউজার থেকে SSE স্ট্রিম পড়ে (১.৫-২ সেকেন্ডেই প্রথম অংশ স্ক্রিনে দেখানোর জন্য)
    */
-  async function callDirectGemini(apiKeys, promptText, expectJson) {
+  async function readGeminiSseStream(res, modelName, onStreamChunk) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let fullText = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+
+        try {
+          const parsed = JSON.parse(payload);
+          const parts = parsed?.candidates?.[0]?.content?.parts || [];
+          let chunkDelta = '';
+          for (const part of parts) {
+            // থিঙ্কিং পার্ট নয়, কেবল মূল আউটপুট টেক্সট সংগ্রহ করা হচ্ছে
+            if (part.text && !part.thought) {
+              chunkDelta += part.text;
+            }
+          }
+          if (chunkDelta) {
+            fullText += chunkDelta;
+            if (typeof onStreamChunk === 'function') {
+              onStreamChunk(fullText, modelName);
+            }
+          }
+        } catch (parseErr) {
+          // খণ্ডিত SSE লাইন উপেক্ষা করা হলো
+        }
+      }
+    }
+
+    return fullText;
+  }
+
+  /**
+   * সরাসরি ব্রাউজার থেকে Gemini API কল করে (স্ট্রিমিং + স্মার্ট থিঙ্কিং বাজেট + ফলব্যাক)
+   */
+  async function callDirectGemini(apiKeys, promptText, expectJson, options = {}) {
+    const {
+      thinkingBudget = 1024,
+      temperature = 0.72,
+      onStreamChunk = null,
+      timeoutMs = 55000
+    } = options;
+
     const candidateModels = getOrderedModelList();
     const now = Date.now();
     let shortestWaitSec = Infinity;
     let sawQuotaError = false;
     let lastNonQuotaError = null;
-
-    const body = {
-      contents: [{ role: 'user', parts: [{ text: promptText }] }],
-      generationConfig: {
-        temperature: 0.75,
-        ...(expectJson ? { responseMimeType: 'application/json' } : {})
-      }
-    };
+    const useStreaming = typeof onStreamChunk === 'function' && typeof ReadableStream !== 'undefined';
 
     for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
       const modelName = candidateModels[mIdx];
+
+      const body = {
+        contents: [{ role: 'user', parts: [{ text: promptText }] }],
+        generationConfig: buildGenerationConfig(modelName, expectJson, thinkingBudget, temperature)
+      };
 
       for (let kIdx = 0; kIdx < apiKeys.length; kIdx++) {
         const key = apiKeys[kIdx];
@@ -457,18 +610,18 @@
           continue;
         }
 
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(key)}`;
+        const actionPath = useStreaming ? 'streamGenerateContent?alt=sse&' : 'generateContent?';
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:${actionPath}key=${encodeURIComponent(key)}`;
 
         try {
-          const res = await fetch(endpoint, {
+          const res = await fetchWithTimeout(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body)
-          });
-
-          const data = await res.json().catch(() => ({}));
+          }, timeoutMs);
 
           if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
             const rawMsg = data?.error?.message || `HTTP ${res.status}`;
             const lowerMsg = rawMsg.toLowerCase();
 
@@ -503,7 +656,18 @@
             continue;
           }
 
-          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          let rawText = '';
+          if (useStreaming && res.body) {
+            rawText = await readGeminiSseStream(res, modelName, onStreamChunk);
+          } else {
+            const data = await res.json().catch(() => ({}));
+            const parts = data?.candidates?.[0]?.content?.parts || [];
+            rawText = parts.filter((p) => p.text && !p.thought).map((p) => p.text).join('');
+            if (!rawText) {
+              rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            }
+          }
+
           if (!rawText) {
             lastNonQuotaError = 'AI থেকে কোনো উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন।';
             continue;
@@ -513,13 +677,7 @@
           quotaShield.lastViaWorker = false;
 
           if (!expectJson) return rawText;
-
-          const cleaned = rawText
-            .replace(/^```json\s*/i, '')
-            .replace(/^```\s*/i, '')
-            .replace(/```\s*$/i, '')
-            .trim();
-          return JSON.parse(cleaned);
+          return safeParseJson(rawText);
         } catch (networkOrParseErr) {
           console.warn(`[QuotaShield] ${modelName} ব্যর্থ:`, networkOrParseErr);
           lastNonQuotaError = networkOrParseErr.message || 'নেটওয়ার্ক সংযোগে সমস্যা হয়েছে।';
@@ -542,46 +700,55 @@
   /**
    * ইউনিফায়েড AI কল ফাংশন: Worker URL থাকলে প্রথমে Worker ব্যবহার করে,
    * না থাকলে বা Worker ব্যর্থ হলে সরাসরি API Key (যদি দেওয়া থাকে) দিয়ে কাজ করে।
+   * options: { thinkingBudget, temperature, onStreamChunk, allowConcurrent, silent, timeoutMs }
    */
-  async function callGeminiAPI(promptText, expectJson = true) {
+  async function callGeminiAPI(promptText, expectJson = true, options = {}) {
+    const {
+      allowConcurrent = false,
+      silent = false
+    } = options;
+
     const workerUrl = getActiveWorkerUrl();
     const apiKeys = getApiKeysList();
 
     if (!workerUrl && apiKeys.length === 0) {
-      openSettingsModal();
+      if (!silent) openSettingsModal();
       throw new Error('অটোমেশনের জন্য অনুগ্রহ করে সেটিংসে Cloudflare Worker URL অথবা Gemini API Key বসান।');
     }
 
-    if (quotaShield.isBusy) {
-      throw new Error('আগের AI রিকোয়েস্টটি এখনো চলছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করুন।');
-    }
+    if (!allowConcurrent) {
+      if (quotaShield.isBusy) {
+        throw new Error('আগের AI রিকোয়েস্টটি এখনো চলছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করুন।');
+      }
 
-    const elapsed = Date.now() - quotaShield.lastCallAt;
-    if (elapsed < quotaShield.cooldownMs) {
-      const waitSec = Math.ceil((quotaShield.cooldownMs - elapsed) / 1000);
-      throw new Error(`কোটা সুরক্ষার জন্য ${waitSec} সেকেন্ড অপেক্ষা করে আবার ক্লিক করুন।`);
-    }
+      const elapsed = Date.now() - quotaShield.lastCallAt;
+      if (elapsed < quotaShield.cooldownMs) {
+        const waitSec = Math.ceil((quotaShield.cooldownMs - elapsed) / 1000);
+        throw new Error(`কোটা সুরক্ষার জন্য ${waitSec} সেকেন্ড অপেক্ষা করে আবার ক্লিক করুন।`);
+      }
 
-    quotaShield.lastCallAt = Date.now();
-    quotaShield.isBusy = true;
+      quotaShield.lastCallAt = Date.now();
+      quotaShield.isBusy = true;
+    }
 
     try {
       if (workerUrl) {
         try {
-          return await callViaWorkerProxy(workerUrl, promptText, expectJson);
+          return await callViaWorkerProxy(workerUrl, promptText, expectJson, options);
         } catch (workerErr) {
-          // Worker-এ কোটা শেষ বা সংযোগ সমস্যা হলে এবং নিজস্ব API Key থাকলে স্বয়ংক্রিয়ভাবে সরাসরি Key দিয়ে চেষ্টা করবে
           if (apiKeys.length > 0 && workerErr.code !== 'UNAUTHORIZED') {
             console.warn('[WorkerProxy] ফলব্যাক হিসেবে সরাসরি API Key চেষ্টা করা হচ্ছে:', workerErr.message);
-            return await callDirectGemini(apiKeys, promptText, expectJson);
+            return await callDirectGemini(apiKeys, promptText, expectJson, options);
           }
           throw workerErr;
         }
       }
 
-      return await callDirectGemini(apiKeys, promptText, expectJson);
+      return await callDirectGemini(apiKeys, promptText, expectJson, options);
     } finally {
-      quotaShield.isBusy = false;
+      if (!allowConcurrent) {
+        quotaShield.isBusy = false;
+      }
     }
   }
 
@@ -603,7 +770,7 @@
     }
 
     try {
-      const res = await fetch(`${rawUrl}/health`, { method: 'GET' });
+      const res = await fetchWithTimeout(`${rawUrl}/health`, { method: 'GET' }, 15000);
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.ok) {
         if (data.configuredKeys > 0) {
@@ -624,15 +791,46 @@
     }
   }
 
-  // ==================== DEEP STUDY MODULE ====================
-  function renderStudySkeleton() {
+  // ==================== DEEP STUDY MODULE (LIVE STREAMING PREVIEW) ====================
+  function renderStudySkeleton(statusText = 'শাস্ত্রীয় প্রমাণ, তুলনামূলক ছক ও পরীক্ষার ফাঁদ প্রস্তুত হচ্ছে...') {
     $('studyNotesContainer').innerHTML = `
       <div class="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+        <div class="flex items-center gap-2 text-xs font-semibold text-saffron-600 dark:text-amber-400">
+          <span class="inline-block w-2 h-2 rounded-full bg-saffron-500 animate-ping"></span>
+          <span>${escapeHtml(statusText)}</span>
+        </div>
         <div class="h-6 w-2/3 rounded skeleton"></div>
         <div class="h-4 w-full rounded skeleton"></div>
         <div class="h-4 w-5/6 rounded skeleton"></div>
         <div class="h-28 w-full rounded-xl skeleton"></div>
         <div class="h-36 w-full rounded-xl skeleton"></div>
+      </div>
+    `;
+  }
+
+  /**
+   * স্ট্রিমিং চলাকালীন ১.৫-২ সেকেন্ডের মধ্যেই শিরোনাম ও মূল পাঠ দেখিয়ে দেয়
+   */
+  function renderProgressiveStudyNote(partialJson, modelName) {
+    const title = extractPartialJsonString(partialJson, 'title');
+    const context = extractPartialJsonString(partialJson, 'context');
+    if (!title && !context) return;
+
+    $('studyNotesContainer').innerHTML = `
+      <div class="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-saffron-300 dark:border-amber-800/60 shadow-sm space-y-3">
+        <div class="flex items-center justify-between gap-2 text-[11px] font-semibold text-saffron-600 dark:text-amber-400">
+          <span class="flex items-center gap-1.5">
+            <span class="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+            লাইভ স্ট্রিমিং চালু (${escapeHtml(modelName)}) — মূল শ্লোক ও তুলনামূলক ছক তৈরি হচ্ছে...
+          </span>
+        </div>
+        ${title ? `<h3 class="text-lg font-bold sanskrit-text text-saffron-700 dark:text-amber-400">${escapeHtml(title)}</h3>` : '<div class="h-6 w-2/3 rounded skeleton"></div>'}
+        ${context ? `<p class="text-sm leading-relaxed text-slate-700 dark:text-slate-200">${escapeHtml(context)}</p>` : '<div class="h-16 w-full rounded skeleton"></div>'}
+      </div>
+      <div class="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+        <div class="text-xs font-semibold text-slate-500">📌 মূল সূত্র/শ্লোক, তুলনামূলক ছক ও NTA Exam Traps সংযুক্ত হচ্ছে...</div>
+        <div class="h-20 w-full rounded-xl skeleton"></div>
+        <div class="h-24 w-full rounded-xl skeleton"></div>
       </div>
     `;
   }
@@ -721,6 +919,8 @@
     }
 
     renderStudySkeleton();
+
+    // গভীরতা ১০০% অটুট রেখে পূর্ণাঙ্গ NET-JRF প্রম্পট
     const prompt = `
 You are an acclaimed Professor of Sanskrit and Chief Examiner for NTA UGC NET-JRF & WB SET (Code 25).
 Create deeply researched, exam-oriented study notes for:
@@ -745,8 +945,21 @@ Return ONLY a valid JSON object with these exact keys:
 Include 4-5 key_quotes and 4-6 comparative_table rows. Never fabricate textual citations.
     `;
 
+    let lastStreamRender = 0;
+    const onStreamChunk = (partialText, modelName) => {
+      const now = Date.now();
+      if (now - lastStreamRender < 140) return;
+      lastStreamRender = now;
+      renderProgressiveStudyNote(partialText, modelName);
+    };
+
     try {
-      const result = await callGeminiAPI(prompt, true);
+      // গভীর নোটসের জন্য Smart Thinking Budget = 1024 + লাইভ স্ট্রিমিং
+      const result = await callGeminiAPI(prompt, true, {
+        thinkingBudget: 1024,
+        temperature: 0.7,
+        onStreamChunk
+      });
       state.notesCache[subunit.id] = result;
       saveState();
       renderStudyNotes();
@@ -763,17 +976,32 @@ Include 4-5 key_quotes and 4-6 comparative_table rows. Never fabricate textual c
     }
   }
 
-  // ==================== INFINITE TOUGH MCQ ENGINE ====================
-  async function fetchFreshMcqs({ unit, subunit, count = 5, difficulty = 'JRF', pattern = 'MIXED', customFocus = '' }) {
+  // ==================== INFINITE TOUGH MCQ ENGINE (PARALLEL BATCHING + PREFETCH) ====================
+
+  /**
+   * একক ব্যাচের (সর্বোচ্চ ৫টি প্রশ্ন) জন্য গভীর শাস্ত্রীয় MCQ আনয়ন করে
+   */
+  async function fetchMcqChunk({
+    unit,
+    subunit,
+    count,
+    difficulty,
+    pattern,
+    customFocus,
+    batchAngle = '',
+    allowConcurrent = false,
+    silent = false
+  }) {
     const avoidList = state.recentConcepts.slice(-20).join(', ') || 'None';
     const patternInstruction = pattern === 'MIXED'
-      ? 'Strictly mix Assertion-Reason (अभिकथन-तर्क), Match List-I with List-II (सुमेलनम्), Statement-I & Statement-II, Chronological/Textual Sequence (कालक्रमः), and Multi-Statement Combination (e.g., केवलम् A तथा C). Avoid simple one-line recall questions.'
-      : `Focus strictly on the NTA pattern: ${pattern}.`;
+      ? (batchAngle || 'Strictly mix Assertion-Reason (अभिकथन-तर्क), Match List-I with List-II (सुमेलनम्), Statement-I & Statement-II, Chronological/Textual Sequence (कालक्रमः), and Multi-Statement Combination (e.g., केवलम् A तथा C). Avoid simple one-line recall questions.')
+      : `Focus strictly on the NTA pattern: ${pattern}.${batchAngle ? ` ${batchAngle}` : ''}`;
 
     const scopeText = customFocus
       ? customFocus
       : `Unit ${unit.number}: ${unit.title_sa} | Sub-unit: ${subunit.title_sa}`;
 
+    // গভীরতা ১০০% বজায় রেখে পূর্ণাঙ্গ প্রশ্ন ও ব্যাখ্যার প্রম্পট
     const prompt = `
 You are an NTA UGC NET-JRF Sanskrit (Code 25) Chief Paper Setter.
 Generate ${count} brand-new, ultra-challenging, non-repeating MCQs strictly from:
@@ -802,23 +1030,32 @@ Rules:
 ]
     `;
 
-    const arr = await callGeminiAPI(prompt, true);
+    // কঠিনতা অনুযায়ী স্মার্ট থিঙ্কিং বাজেট (JRF/Extreme = 1024, NET = 512)
+    const thinkingBudget = difficulty === 'NET' ? 512 : 1024;
+    const arr = await callGeminiAPI(prompt, true, {
+      thinkingBudget,
+      temperature: 0.72,
+      allowConcurrent,
+      silent
+    });
+
     if (!Array.isArray(arr)) throw new Error('অপ্রত্যাশিত JSON ফরম্যাট। অনুগ্রহ করে আবার চেষ্টা করুন।');
 
     const timestamp = Date.now();
+    const randSuffix = Math.floor(Math.random() * 10000);
     return arr.map((item, idx) => {
       const normalizedOptions = Array.isArray(item.options)
         ? { A: item.options[0], B: item.options[1], C: item.options[2], D: item.options[3] }
         : (item.options || { A: '', B: '', C: '', D: '' });
 
-      const tag = item.concept_tag || `concept_${timestamp}_${idx}`;
+      const tag = item.concept_tag || `concept_${timestamp}_${randSuffix}_${idx}`;
       if (!state.recentConcepts.includes(tag)) {
         state.recentConcepts.push(tag);
         if (state.recentConcepts.length > 40) state.recentConcepts.shift();
       }
 
       return {
-        id: `ai_${timestamp}_${idx}`,
+        id: `ai_${timestamp}_${randSuffix}_${idx}`,
         unit_id: unit ? unit.id : 'mixed',
         subunit_id: subunit ? subunit.id : 'mixed',
         type: item.type || 'NTA JRF MCQ',
@@ -837,18 +1074,200 @@ Rules:
     });
   }
 
-  function renderMcqSkeleton() {
-    $('mcqFeedContainer').innerHTML = [1, 2].map(() => `
-      <div class="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
-        <div class="h-4 w-1/3 rounded skeleton"></div>
-        <div class="h-5 w-full rounded skeleton"></div>
-        <div class="h-20 w-full rounded-xl skeleton"></div>
-        <div class="grid sm:grid-cols-2 gap-2">
-          <div class="h-10 rounded-xl skeleton"></div>
-          <div class="h-10 rounded-xl skeleton"></div>
+  /**
+   * ৫টির বেশি প্রশ্ন হলে স্বয়ংক্রিয়ভাবে সমান্তরাল (Parallel) ব্যাচে ভাগ করে দ্রুত + গভীর প্রশ্ন আনে
+   */
+  async function fetchFreshMcqs({
+    unit,
+    subunit,
+    count = 5,
+    difficulty = 'JRF',
+    pattern = 'MIXED',
+    customFocus = '',
+    onBatchReady = null,
+    silent = false
+  }) {
+    // একসাথে ৫টি বা কম হলে সাধারণ একক রিকোয়েস্ট
+    if (count <= 5) {
+      const single = await fetchMcqChunk({
+        unit,
+        subunit,
+        count,
+        difficulty,
+        pattern,
+        customFocus,
+        allowConcurrent: silent,
+        silent
+      });
+      if (typeof onBatchReady === 'function') onBatchReady(single);
+      return single;
+    }
+
+    // প্যারালাল ব্যাচিং: বড় সংখ্যাকে সর্বোচ্চ ৫টির ব্যাচে সমানভাবে ভাগ করা (যেমন 8->[4,4], 10->[5,5], 20->[5,5,5,5])
+    if (!silent) {
+      if (!hasAiAccess()) {
+        openSettingsModal();
+        throw new Error('অটোমেশনের জন্য অনুগ্রহ করে সেটিংসে Cloudflare Worker URL অথবা Gemini API Key বসান।');
+      }
+      if (quotaShield.isBusy) {
+        throw new Error('আগের AI রিকোয়েস্টটি এখনো চলছে। অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করুন।');
+      }
+      const elapsed = Date.now() - quotaShield.lastCallAt;
+      if (elapsed < quotaShield.cooldownMs) {
+        const waitSec = Math.ceil((quotaShield.cooldownMs - elapsed) / 1000);
+        throw new Error(`কোটা সুরক্ষার জন্য ${waitSec} সেকেন্ড অপেক্ষা করে আবার ক্লিক করুন।`);
+      }
+      quotaShield.lastCallAt = Date.now();
+      quotaShield.isBusy = true;
+    }
+
+    const numBatches = Math.ceil(count / 5);
+    const baseSize = Math.floor(count / numBatches);
+    const remainder = count % numBatches;
+    const chunkSizes = Array.from({ length: numBatches }, (_, i) => baseSize + (i < remainder ? 1 : 0));
+
+    // প্রতিটি প্যারালাল ব্যাচকে ভিন্ন ভিন্ন কোণ/প্যাটার্ন দেওয়া যাতে ডুপ্লিকেট প্রশ্ন না হয় এবং গভীরতা বাড়ে
+    const mixedAngles = [
+      'Focus this batch strictly on Assertion-Reason (अभिकथन-तर्क) and Match List-I with List-II (सुमेलनम्) covering primary verses, sutras, and core terminology.',
+      'Focus this batch strictly on Statement-I & Statement-II (कथनम्-I एवं II), Chronological/Textual Sequence (कालक्रमः), and Multi-Statement Combination covering commentaries and subtle exceptions.',
+      'Focus this batch on rare textual citations, comparative views of different Acharyas, Match List (सुमेलनम्), and Assertion-Reason (अभिकथन-तर्क).',
+      'Focus this batch on deep analytical distinctions, Multi-Statement Combination (केवलम् A तथा C), and Statement-I & II traps from advanced sections.'
+    ];
+
+    const specificAngles = [
+      'Angle 1: Focus on foundational sutras, definitions, and primary textual proofs.',
+      'Angle 2: Focus on commentators (Bhashyakaras/Tikakaras), exceptions, and comparative differences.',
+      'Angle 3: Focus on structural sequences, classifications, and nuanced doctrinal debates.',
+      'Angle 4: Focus on high-yield exam traps and less-common textual cross-references.'
+    ];
+
+    try {
+      const promises = chunkSizes.map((chunkCount, idx) => {
+        const batchAngle = pattern === 'MIXED'
+          ? mixedAngles[idx % mixedAngles.length]
+          : specificAngles[idx % specificAngles.length];
+
+        return fetchMcqChunk({
+          unit,
+          subunit,
+          count: chunkCount,
+          difficulty,
+          pattern,
+          customFocus,
+          batchAngle,
+          allowConcurrent: true,
+          silent
+        }).then((batchItems) => {
+          // প্রতিটি ব্যাচ তৈরি হওয়ার সাথে সাথেই UI-তে দেখানো যায়
+          if (typeof onBatchReady === 'function' && batchItems.length > 0) {
+            onBatchReady(batchItems);
+          }
+          return batchItems;
+        });
+      });
+
+      const settled = await Promise.allSettled(promises);
+      const combined = [];
+      let firstError = null;
+
+      settled.forEach((res) => {
+        if (res.status === 'fulfilled' && Array.isArray(res.value)) {
+          combined.push(...res.value);
+        } else if (!firstError && res.status === 'rejected') {
+          firstError = res.reason;
+        }
+      });
+
+      if (combined.length === 0) {
+        throw firstError || new Error('প্রশ্ন তৈরি করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+      }
+
+      // ডুপ্লিকেট concept_tag থাকলে ফিল্টার করে পরিষ্কার রাখা
+      const seenTags = new Set();
+      return combined.filter((q) => {
+        if (seenTags.has(q.concept_tag)) return false;
+        seenTags.add(q.concept_tag);
+        return true;
+      });
+    } finally {
+      if (!silent) {
+        quotaShield.isBusy = false;
+      }
+    }
+  }
+
+  /**
+   * প্রি-ফেচ ক্যাশে কী (Key) তৈরি করে
+   */
+  function getMcqPrefetchKey(subunitId, difficulty, pattern, count) {
+    return `${subunitId}::${difficulty}::${pattern}::${count}`;
+  }
+
+  /**
+   * ব্যবহারকারী একটি টপিকে ৩টি প্রশ্ন সলভ করলেই নিঃশব্দে ব্যাকগ্রাউন্ডে পরের ৫টি গভীর প্রশ্ন তৈরি করে রাখে
+   * (কোটা বাঁচাতে অযথা আগে কল করে না, এবং মূল কাজে কোনো বাধা দেয় না)
+   */
+  function maybePrefetchNextMcqs() {
+    if (!hasAiAccess() || quotaShield.isBusy) return;
+    if (state.activeTab !== 'mcq') return;
+
+    const { unit, subunit } = getActiveUnitAndSubunit();
+    if (!unit || !subunit) return;
+
+    const count = parseInt($('mcqCount')?.value, 10) || 5;
+    if (count > 5) return; // ব্যাকগ্রাউন্ডে কেবল হালকা ৫টির ব্যাচ প্রি-ফেচ করলে কোটা নিরাপদ থাকে
+
+    const difficulty = $('mcqDifficulty')?.value || 'JRF';
+    const pattern = $('mcqPattern')?.value || 'MIXED';
+    const cacheKey = getMcqPrefetchKey(subunit.id, difficulty, pattern, count);
+
+    if (prefetchStore.ready[cacheKey] || prefetchStore.inFlight[cacheKey]) return;
+
+    const solvedInSub = state.generatedMcqs.filter(
+      (q) => q.subunit_id === subunit.id && q.userSelected !== null && q.userSelected !== undefined
+    ).length;
+
+    const lastTriggeredAt = prefetchStore.triggered[subunit.id] || 0;
+    // প্রতি ৩টি প্রশ্ন সলভ করার পর একবার ব্যাকগ্রাউন্ড প্রি-ফেচ চালু হবে
+    if (solvedInSub < 3 || solvedInSub - lastTriggeredAt < 3) return;
+
+    prefetchStore.triggered[subunit.id] = solvedInSub;
+
+    prefetchStore.inFlight[cacheKey] = fetchFreshMcqs({
+      unit,
+      subunit,
+      count,
+      difficulty,
+      pattern,
+      silent: true
+    })
+      .then((fresh) => {
+        if (Array.isArray(fresh) && fresh.length > 0) {
+          prefetchStore.ready[cacheKey] = fresh;
+        }
+        return fresh;
+      })
+      .catch(() => null)
+      .finally(() => {
+        delete prefetchStore.inFlight[cacheKey];
+      });
+  }
+
+  function renderMcqSkeleton(batchHint = '') {
+    $('mcqFeedContainer').innerHTML = `
+      ${batchHint ? `<div class="px-4 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs font-semibold text-amber-800 dark:text-amber-300 flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-saffron-500 animate-ping"></span><span>${escapeHtml(batchHint)}</span></div>` : ''}
+      ${[1, 2].map(() => `
+        <div class="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+          <div class="h-4 w-1/3 rounded skeleton"></div>
+          <div class="h-5 w-full rounded skeleton"></div>
+          <div class="h-20 w-full rounded-xl skeleton"></div>
+          <div class="grid sm:grid-cols-2 gap-2">
+            <div class="h-10 rounded-xl skeleton"></div>
+            <div class="h-10 rounded-xl skeleton"></div>
+          </div>
         </div>
-      </div>
-    `).join('');
+      `).join('')}
+    `;
   }
 
   function recordAnswerStat(q, isCorrect) {
@@ -864,6 +1283,8 @@ Rules:
     }
     saveState();
     renderSyllabusTree($('syllabusSearch').value);
+    // সক্রিয় অভ্যাসের সময় পরের ব্যাচ ব্যাকগ্রাউন্ডে প্রস্তুত রাখার চেষ্টা
+    maybePrefetchNextMcqs();
   }
 
   function renderMcqFeed() {
@@ -974,18 +1395,87 @@ Rules:
     const count = parseInt($('mcqCount').value, 10) || 5;
     const difficulty = $('mcqDifficulty').value;
     const pattern = $('mcqPattern').value;
+    const cacheKey = subunit ? getMcqPrefetchKey(subunit.id, difficulty, pattern, count) : '';
 
-    renderMcqSkeleton();
-    try {
-      const fresh = await fetchFreshMcqs({ unit, subunit, count, difficulty, pattern });
-      state.generatedMcqs = [...fresh, ...state.generatedMcqs];
+    // ১. ব্যাকগ্রাউন্ডে আগে থেকেই প্রস্তুত প্রশ্ন থাকলে ০ সেকেন্ডে তাৎক্ষণিক পরিবেশন
+    if (cacheKey && prefetchStore.ready[cacheKey]) {
+      const instantBatch = prefetchStore.ready[cacheKey];
+      delete prefetchStore.ready[cacheKey];
+      state.generatedMcqs = [...instantBatch, ...state.generatedMcqs];
       saveState();
       $('chkBookmarkedOnly').checked = false;
       renderMcqFeed();
+      showToast(`⚡ ব্যাকগ্রাউন্ডে আগে থেকেই তৈরি ${instantBatch.length}টি গভীর প্রশ্ন তাৎক্ষণিকভাবে লোড হয়েছে!`, 3800);
+      return;
+    }
+
+    // ২. ব্যাকগ্রাউন্ড প্রি-ফেচ মাঝপথে চলমান থাকলে নতুন কল না করে সেটির জন্যই অপেক্ষা করা
+    if (cacheKey && prefetchStore.inFlight[cacheKey]) {
+      renderMcqSkeleton('ব্যাকগ্রাউন্ডে তৈরি হওয়া গভীর প্রশ্নপত্র লোড হচ্ছে...');
+      try {
+        const awaited = await prefetchStore.inFlight[cacheKey];
+        if (Array.isArray(awaited) && awaited.length > 0) {
+          delete prefetchStore.ready[cacheKey];
+          state.generatedMcqs = [...awaited, ...state.generatedMcqs];
+          saveState();
+          $('chkBookmarkedOnly').checked = false;
+          renderMcqFeed();
+          showToast(`⚡ ${awaited.length}টি গভীর প্রশ্ন তৈরি হয়েছে!`, 3800);
+          return;
+        }
+      } catch (e) {
+        // ব্যর্থ হলে নিচে স্বাভাবিক প্রবাহে নতুন কল করবে
+      }
+    }
+
+    renderMcqSkeleton(
+      count > 5
+        ? `প্যারালাল মোডে ${count}টি গভীর শাস্ত্রীয় প্রশ্ন তৈরি হচ্ছে (প্রথম ব্যাচ তৈরি হলেই স্ক্রিনে চলে আসবে)...`
+        : `${count}টি গভীর শাস্ত্রীয় প্রশ্ন তৈরি হচ্ছে...`
+    );
+
+    const addedIds = new Set();
+    let streamedCount = 0;
+
+    try {
+      const fresh = await fetchFreshMcqs({
+        unit,
+        subunit,
+        count,
+        difficulty,
+        pattern,
+        onBatchReady: (batchItems) => {
+          // বড় প্রশ্নপত্রের (৮ বা ১০টি) প্রথম ব্যাচ আসামাত্র স্ক্রিনে দেখিয়ে দেওয়া
+          if (count > 5) {
+            const uniqueNew = batchItems.filter((q) => !addedIds.has(q.id));
+            uniqueNew.forEach((q) => addedIds.add(q.id));
+            if (uniqueNew.length > 0) {
+              streamedCount += uniqueNew.length;
+              state.generatedMcqs = [...uniqueNew, ...state.generatedMcqs];
+              saveState();
+              $('chkBookmarkedOnly').checked = false;
+              renderMcqFeed();
+              if (streamedCount < count) {
+                showToast(`⚡ প্রথম ${streamedCount}টি প্রশ্ন চলে এসেছে! বাকিগুলো তৈরি হচ্ছে...`, 2600);
+              }
+            }
+          }
+        }
+      });
+
+      // একক ব্যাচ হলে বা কোনো অবশিষ্ট প্রশ্ন থাকলে যুক্ত করা
+      const remaining = fresh.filter((q) => !addedIds.has(q.id));
+      if (remaining.length > 0) {
+        state.generatedMcqs = [...remaining, ...state.generatedMcqs];
+        saveState();
+        $('chkBookmarkedOnly').checked = false;
+        renderMcqFeed();
+      }
+
       const viaFallback = quotaShield.lastUsedModel && quotaShield.lastUsedModel !== state.model;
       showToast(
         viaFallback
-          ? `⚡ ফলব্যাক মডেল (${quotaShield.lastUsedModel}) দিয়ে ${fresh.length}টি নতুন প্রশ্ন তৈরি হয়েছে!`
+          ? `⚡ ফলব্যাক মডেল (${quotaShield.lastUsedModel}) দিয়ে ${fresh.length}টি নতুন গভীর প্রশ্ন তৈরি হয়েছে!`
           : `${fresh.length}টি নতুন কঠিনতম প্রশ্ন তৈরি হয়েছে!`,
         4200
       );
@@ -1048,7 +1538,9 @@ Rules:
 
     const btn = $('btnStartCbt');
     btn.disabled = true;
-    btn.textContent = '⏳ প্রশ্নপত্র তৈরি হচ্ছে (AI)...';
+    btn.textContent = count > 5
+      ? `⏳ প্যারালাল মোডে ${count}টি প্রশ্নপত্র তৈরি হচ্ছে (AI)...`
+      : '⏳ প্রশ্নপত্র তৈরি হচ্ছে (AI)...';
 
     let examQuestions = [];
     try {
@@ -1056,13 +1548,18 @@ Rules:
         const customFocus = scope === 'full_syllabus'
           ? 'Full NTA UGC NET Sanskrit Code 25 Syllabus spanning across Units 1 to 10 (Veda, Darshana, Vyakarana, Sahitya, Kavyashastra, Epigraphy, Dharmashastra).'
           : `Unit ${unit.number}: ${unit.title_sa} (covering multiple sub-units deeply)`;
+        let loadedSoFar = 0;
         examQuestions = await fetchFreshMcqs({
           unit: scope === 'full_syllabus' ? null : unit,
           subunit: null,
           count,
           difficulty: 'JRF',
           pattern: 'MIXED',
-          customFocus
+          customFocus,
+          onBatchReady: (batch) => {
+            loadedSoFar += batch.length;
+            btn.textContent = `⏳ প্রশ্নপত্র প্রস্তুত হচ্ছে (${Math.min(loadedSoFar, count)} / ${count})...`;
+          }
         });
       } else {
         examQuestions = buildOfflineCbtPool(scope, unit, count);
